@@ -440,6 +440,59 @@ async fn switch_to(state: &Arc<AppState>, key: &str, target: &Profile) {
     }
 }
 
+/// Chat requests: prepend a fresh local-time system message (hidden from
+/// the client's view — never added to the conversation history) so the
+/// model knows what day and hour it is. English, always on, once per
+/// request — the timestamp stays current across a long conversation.
+async fn inject_time_context(
+    m: &str,
+    path: &str,
+    req: Request<Body>,
+) -> Result<Request<Body>, (StatusCode, String)> {
+    if m != "POST" || (path != "/chat/completions" && path != "/v1/chat/completions") {
+        return Ok(req);
+    }
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+    let body = axum::body::to_bytes(req.into_body(), 100 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Ok(rebuild_request(method, uri, headers, body.to_vec()));
+    };
+    let Some(msgs) = v.get("messages").and_then(|x| x.as_array()).cloned() else {
+        return Ok(rebuild_request(method, uri, headers, body.to_vec()));
+    };
+
+    let now = chrono::Local::now();
+    let msg = format!(
+        "Current local date and time: {} ({}).",
+        now.format("%Y-%m-%d %A %H:%M"),
+        now.format("%:z")
+    );
+    let mut out = Vec::with_capacity(msgs.len() + 1);
+    out.push(serde_json::json!({ "role": "system", "content": msg }));
+    out.extend(msgs);
+    v["messages"] = serde_json::Value::Array(out);
+    let bytes = serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec());
+    Ok(rebuild_request(method, uri, headers, bytes))
+}
+
+fn rebuild_request(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+) -> Request<Body> {
+    let mut req = Request::new(Body::from(body));
+    *req.method_mut() = method;
+    *req.uri_mut() = uri;
+    *req.headers_mut() = headers;
+    req
+}
+
 /// Chat completions model routing. Router: a composite id in the body's
 /// `model` field selects the profile (switching the active one when needed)
 /// and `model` is rewritten to the bare id the backend expects; anything
@@ -640,6 +693,9 @@ pub async fn run_proxy(
         // endpoints (synthetic models, /models/load, /props) — this
         // instance only relays traffic and mirrors the remote /api/stats
         // onto the local dashboard.
+        // Chat requests: hidden local-time system message (see inject_time_context).
+        let req = inject_time_context(&m, &path, req).await?;
+
         if state.is_remote() {
             state.stats.request_started(&m, &path);
             if let Err(e) = wait_remote_ready(&state).await {
