@@ -1025,6 +1025,9 @@ async fn do_chat(
         .client
         .post(&url)
         .header("content-type", "application/json")
+        // Internal source marker: tells the proxy's date-injection that this
+        // request came from the Telegram bot.
+        .header("x-llm-proxy-source", "telegram")
         .body(body.to_string());
     if let Some(t) = &state.config.token {
         if !t.is_empty() {

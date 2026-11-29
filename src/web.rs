@@ -271,6 +271,9 @@ async fn api_chat(
         .client
         .post(&url)
         .header("content-type", "application/json")
+        // Internal source marker: tells the proxy's date-injection that this
+        // request came from the dashboard (nothing else sets this header).
+        .header("x-llm-proxy-source", "dashboard")
         .header("authorization", auth)
         .body(body)
         .send()

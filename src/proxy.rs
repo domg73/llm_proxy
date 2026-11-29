@@ -440,38 +440,50 @@ async fn switch_to(state: &Arc<AppState>, key: &str, target: &Profile) {
     }
 }
 
-/// Chat requests: prepend a fresh local-time system message (hidden from
-/// the client's view — never added to the conversation history) so the
-/// model knows what day and hour it is. English, always on, once per
-/// request — the timestamp stays current across a long conversation.
-async fn inject_time_context(
+/// Chat requests from internal clients (dashboard, Telegram bot): prepend
+/// a hidden local-date system message (never shown in the client's
+/// history, never added to the UI) so the model has a sense of past and
+/// future. Only the date — a day's stable prefix keeps the backend prompt
+/// cache hot across the session (an hourly timestamp would still flip the
+/// prefix every hour, a minute-precision one every minute). English,
+/// always on, once per request. External clients (e.g. pi) carry no
+/// `x-llm-proxy-source` header and are passed through untouched — pi has
+/// full tool access and does not need it.
+async fn inject_date_context(
     m: &str,
     path: &str,
     req: Request<Body>,
 ) -> Result<Request<Body>, (StatusCode, String)> {
-    if m != "POST" || (path != "/chat/completions" && path != "/v1/chat/completions") {
-        return Ok(req);
-    }
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let headers = req.headers().clone();
+    let mut headers = req.headers().clone();
+    let source = headers
+        .get("x-llm-proxy-source")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    headers.remove("x-llm-proxy-source");
     let body = axum::body::to_bytes(req.into_body(), 100 * 1024 * 1024)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
+    let method_c = method.clone();
+    let uri_c = uri.clone();
+    let pass = |body: Vec<u8>| rebuild_request(method_c.clone(), uri_c.clone(), headers.clone(), body);
+    if m != "POST"
+        || (path != "/chat/completions" && path != "/v1/chat/completions")
+        || source.as_deref() != Some("dashboard") && source.as_deref() != Some("telegram")
+    {
+        return Ok(pass(body.to_vec()));
+    }
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return Ok(rebuild_request(method, uri, headers, body.to_vec()));
+        return Ok(pass(body.to_vec()));
     };
     let Some(msgs) = v.get("messages").and_then(|x| x.as_array()).cloned() else {
-        return Ok(rebuild_request(method, uri, headers, body.to_vec()));
+        return Ok(pass(body.to_vec()));
     };
 
     let now = chrono::Local::now();
-    let msg = format!(
-        "Current local date and time: {} ({}).",
-        now.format("%Y-%m-%d %A %H:%M"),
-        now.format("%:z")
-    );
+    let msg = format!("Current local date: {}.", now.format("%Y-%m-%d %A"));
     let mut out = Vec::with_capacity(msgs.len() + 1);
     out.push(serde_json::json!({ "role": "system", "content": msg }));
     out.extend(msgs);
@@ -693,8 +705,9 @@ pub async fn run_proxy(
         // endpoints (synthetic models, /models/load, /props) — this
         // instance only relays traffic and mirrors the remote /api/stats
         // onto the local dashboard.
-        // Chat requests: hidden local-time system message (see inject_time_context).
-        let req = inject_time_context(&m, &path, req).await?;
+        // Chat requests from internal clients (dashboard, bot): hidden local-date
+        // system message (see inject_date_context).
+        let req = inject_date_context(&m, &path, req).await?;
 
         if state.is_remote() {
             state.stats.request_started(&m, &path);
@@ -1004,6 +1017,7 @@ async fn relay(
             if matches!(
                 k.as_str(),
                 "host" | "content-length" | "transfer-encoding"
+                | "x-llm-proxy-source"
             ) {
                 continue;
             }
