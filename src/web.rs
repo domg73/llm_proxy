@@ -47,9 +47,9 @@ fn strip_bg(html: &str) -> String {
 
 /// Serves the dashboard. With `--dev` the page is re-read from disk on
 /// every request (CWD-relative `src/web/dashboard.html`, falling back to the
-/// repo root found by walking up from the exe — the mock-GPU flow copies the
+/// repo root found by walking up from the exe â€” the mock-GPU flow copies the
 /// exe into `test\mock_gpu` and runs it from there), so layout iterations
-/// need only a browser refresh — no rebuild. Falls back to the embedded
+/// need only a browser refresh â€” no rebuild. Falls back to the embedded
 /// copy when the file is missing.
 async fn dashboard() -> Response {
     if dev_mode() {
@@ -115,7 +115,7 @@ async fn api_stats(st: axum::extract::State<Arc<AppState>>) -> Response {
     stats_json(&st.0).await
 }
 
-/// GET /api/backend-log?since=<seq> — the backend's stdout/stderr ring
+/// GET /api/backend-log?since=<seq> â€” the backend's stdout/stderr ring
 /// (dashboard card). Local mode: read the ring. Bridge mode: forward to
 /// the remote proxy's /api/backend-log (served on its proxy port; the
 /// local token equals the remote's). Lines carry monotonic seq numbers;
@@ -177,7 +177,7 @@ async fn api_backend_log(
 /// attached to). Token-gated like every other stats route. Bridge
 /// instances have no local profiles: 405.
 /// Relay a bridged-instance admin call to the remote proxy. The bridge
-/// has no local backend — the remote does.
+/// has no local backend â€” the remote does.
 async fn bridge_admin(
     st: &Arc<AppState>,
     path: &str,
@@ -195,7 +195,7 @@ async fn bridge_admin(
             .header("content-type", "application/json")
             .body(b.to_string());
     }
-    let mut resp = match req.send().await {
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("remote error: {e}")).into_response();
@@ -232,7 +232,7 @@ pub async fn api_admin_profile(
         return (StatusCode::NOT_FOUND, format!("unknown profile: {name}")).into_response();
     }
     info!(%name, "remote-admin: switch profile requested");
-    // Windows: serialized on the SAME action channel as the local tray —
+    // Windows: serialized on the SAME action channel as the local tray â€”
     // single shared lifecycle, last command wins (local tray + remote
     // admin, several bridges on the same server).
     #[cfg(windows)]
@@ -248,7 +248,7 @@ pub async fn api_admin_profile(
     }
     #[cfg(not(windows))]
     {
-        // Linux: no tray/dispatcher — run the switch directly (routing +
+        // Linux: no tray/dispatcher â€” run the switch directly (routing +
         // persistence; for a managed profile start_switch also stops the
         // old backend and spawns the new one, serialized by the ops lock).
         crate::proxy::start_switch(&st.0, name);
@@ -257,7 +257,7 @@ pub async fn api_admin_profile(
 }
 
 /// Remote-admin: stop the backend of THIS proxy. 406 when the active
-/// profile is external (no `exe` — not managed by the proxy) or in
+/// profile is external (no `exe` â€” not managed by the proxy) or in
 /// bridge mode.
 pub async fn api_admin_stop(st: axum::extract::State<Arc<AppState>>) -> Response {
     if st.0.is_remote() {
@@ -285,7 +285,7 @@ pub async fn api_admin_stop(st: axum::extract::State<Arc<AppState>>) -> Response
     }
     #[cfg(not(windows))]
     {
-        // Linux: no tray dispatcher — run the stop directly (the state
+        // Linux: no tray dispatcher â€” run the stop directly (the state
         // machine serializes it with switches/wake-on-traffic).
         st.0.backend.stop().await;
     }
@@ -294,8 +294,8 @@ pub async fn api_admin_stop(st: axum::extract::State<Arc<AppState>>) -> Response
 
 /// Chat bridge for the dashboard: same-origin POST from the browser is
 /// forwarded to the proxy's own port (in-process loopback), so the request
-/// goes through the normal proxy path — same stats recording, same active
-/// profile — and the SSE stream is piped back to the browser untouched.
+/// goes through the normal proxy path â€” same stats recording, same active
+/// profile â€” and the SSE stream is piped back to the browser untouched.
 async fn api_chat(
     st: axum::extract::State<Arc<AppState>>,
     body: axum::body::Bytes,
@@ -341,7 +341,7 @@ async fn api_chat(
 }
 
 /// The app icon as favicon: the multi-size `.ico` is embedded and served
-/// at `/favicon.ico` (browsers request it automatically — no HTML change).
+/// at `/favicon.ico` (browsers request it automatically â€” no HTML change).
 async fn favicon() -> Response {
     (
         [("content-type", "image/x-icon".to_string())],
@@ -424,7 +424,7 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
             },
             "profile": {
                 "name": state.remote_addr(),
-                "model_id": "—",
+                "model_id": "â€”",
                 "backend_host": state.remote_addr(),
                 "backend_port": 0,
                 "backend_exe": "remote",
@@ -437,7 +437,7 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
             "stats": { "requests": [], "errors": 0, "avg_response_ms": 0 },
         }));
         // The bridge's dashboard does not expose the remote's profile list:
-        // admin actions on a bridge instance are 405 — switching happens from
+        // admin actions on a bridge instance are 405 â€” switching happens from
         // the remote's own dashboard (local admin API) or the bridge's tray
         // (which polls the remote directly, app.rs).
         if let Some(o) = v.as_object_mut() {
@@ -479,7 +479,7 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
 
     // Managed profile (declares an `exe`): the proxy owns the backend
     // lifecycle (state machine, pid, advertised capabilities from the
-    // toml). External profile: no state machine — the backend answers
+    // toml). External profile: no state machine â€” the backend answers
     // /props and /metrics itself when up; the toml values are the
     // fallback while it is down.
     let managed = !profile.exe.trim().is_empty();
@@ -529,7 +529,7 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
     let backend_exe = if managed {
         exe_display(&profile.exe)
     } else {
-        "—".to_string()
+        "â€”".to_string()
     };
 
     let sys = {
@@ -551,7 +551,7 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
         .into_iter()
         .map(|k| serde_json::json!({ "id": k, "name": k, "active": k == &active_name }))
         .collect::<Vec<_>>();
-    // The model_id clients use: the configured one — the proxy translates
+    // The model_id clients use: the configured one â€” the proxy translates
     // it to the backend's own id on the relay when they differ, so the
     // composite <profile>/<model_id> built from this stays routable.
     let model_id = profile.model_id();
@@ -576,7 +576,7 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
             "state": state_name,
             "pid": backend_pid,
             // Windowed tok/s from the cumulative counters (null until the
-            // backend answers and exposes them — the dashboard falls back
+            // backend answers and exposes them â€” the dashboard falls back
             // to the raw gauges).
             "throughput": match throughput {
                 Some((prefill, decode)) => serde_json::json!({
@@ -614,7 +614,7 @@ fn exe_display(exe: &str) -> String {
 /// Windowed throughput (tok/s, prefill/decode) from the backend's
 /// CUMULATIVE token counters over the last 5 s. The raw `*_seconds`
 /// gauges are not portable: llama.cpp's are the rate since the previous
-/// poll and go to zero between turns, ninfer's keep the last batch rate —
+/// poll and go to zero between turns, ninfer's keep the last batch rate â€”
 /// the counters, in the identical format on both backends, make the
 /// dashboard number backend-independent.
 fn throughput_window(state: &Arc<AppState>, pairs: &[(String, f64)]) -> Option<(f64, f64)> {
