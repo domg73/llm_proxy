@@ -176,12 +176,51 @@ async fn api_backend_log(
 /// tray sends it (it relays the user's command to the server it is
 /// attached to). Token-gated like every other stats route. Bridge
 /// instances have no local profiles: 405.
+/// Relay a bridged-instance admin call to the remote proxy. The bridge
+/// has no local backend — the remote does.
+async fn bridge_admin(
+    st: &Arc<AppState>,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Response {
+    let url = format!("{}{path}", st.remote_base());
+    let mut req = st.client.post(&url).timeout(std::time::Duration::from_secs(30));
+    if let Some(t) = &st.config.token {
+        if !t.is_empty() {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+    }
+    if let Some(b) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(b.to_string());
+    }
+    let mut resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("remote error: {e}")).into_response();
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let status_code = StatusCode::from_u16(status.as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status_code, text).into_response()
+}
+
 pub async fn api_admin_profile(
     st: axum::extract::State<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
+    // Bridge mode: relay the switch to the remote (which owns the backend).
     if st.0.is_remote() {
-        return (StatusCode::NOT_ACCEPTABLE, "bridge mode: no local profiles").into_response();
+        let name: Option<String> = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("profile").and_then(|v| v.as_str()).map(str::to_string));
+        if name.is_none() {
+            return (StatusCode::BAD_REQUEST, r#"expected {"profile": "<name>"}"#).into_response();
+        }
+        return bridge_admin(&st.0, "/api/admin/profile", Some(serde_json::json!({"profile": name.unwrap()}))).await;
     }
     let name = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
@@ -222,7 +261,7 @@ pub async fn api_admin_profile(
 /// bridge mode.
 pub async fn api_admin_stop(st: axum::extract::State<Arc<AppState>>) -> Response {
     if st.0.is_remote() {
-        return (StatusCode::NOT_ACCEPTABLE, "bridge mode: no local backend").into_response();
+        return bridge_admin(&st.0, "/api/admin/stop", None).await;
     }
     let profile = st.0.active_profile();
     if profile.exe.trim().is_empty() {
