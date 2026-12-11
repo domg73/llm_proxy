@@ -469,11 +469,29 @@ pub async fn stats_value(state: &Arc<AppState>) -> serde_json::Value {
     }
     if let Ok(resp) = req.send().await {
         if let Ok(text) = resp.text().await {
-            let pairs = parse_metrics(&text);
-            for (name, value) in &pairs {
-                metrics.push(serde_json::json!({ "name": name, "value": value }));
+            // Format detection: Prometheus text (llama.cpp/ninfer family) or
+            // raw JSON (basalt). The JSON fallback flattens the useful
+            // numeric fields to dotted names — same card, same feed.
+            let json = text
+                .trim_start()
+                .starts_with('{')
+                .then(|| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .flatten();
+            match json {
+                Some(v) => {
+                    for (name, value) in parse_json_metrics(&v) {
+                        metrics.push(serde_json::json!({ "name": name, "value": value }));
+                    }
+                    throughput = json_throughput(&v);
+                }
+                None => {
+                    let pairs = parse_metrics(&text);
+                    for (name, value) in &pairs {
+                        metrics.push(serde_json::json!({ "name": name, "value": value }));
+                    }
+                    throughput = throughput_window(state, &pairs);
+                }
             }
-            throughput = throughput_window(state, &pairs);
         }
     }
 
@@ -646,6 +664,70 @@ fn throughput_window(state: &Arc<AppState>, pairs: &[(String, f64)]) -> Option<(
     None
 }
 
+/// JSON metrics fallback (basalt family): the backend's /metrics is raw
+/// JSON, not Prometheus text. Flatten the useful numeric fields to dotted
+/// names for the same dashboard card: `totals.*` (cumulative since start),
+/// `live.*` (current engine state), `gpu.*` (first GPU snapshot),
+/// `last.*` (the most recent finished request).
+fn parse_json_metrics(v: &serde_json::Value) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    let mut add = |name: &str, val: &serde_json::Value| {
+        if let Some(f) = val.as_f64() {
+            out.push((name.to_string(), f));
+        }
+    };
+    if let Some(t) = v.get("totals").and_then(|t| t.as_object()) {
+        for (k, val) in t {
+            if !k.starts_with("cost") {
+                add(&format!("totals.{k}"), val);
+            }
+        }
+    }
+    if let Some(l) = v.get("live").and_then(|l| l.as_object()) {
+        for k in ["tok_s", "queued", "prompt_tokens", "generated", "elapsed_s", "prefill_tok_s_mean"] {
+            if let Some(val) = l.get(k) {
+                add(&format!("live.{k}"), val);
+            }
+        }
+    }
+    if let Some(g) = v.pointer("/hardware/gpus/0") {
+        for k in ["util", "mem_used", "mem_total", "temp", "power", "power_limit", "sm_clock", "mem_clock"] {
+            if let Some(val) = g.get(k) {
+                add(&format!("gpu.{k}"), val);
+            }
+        }
+    }
+    // requests[] is NEWEST-FIRST: the first entry is the latest request.
+    if let Some(last) = v.get("requests").and_then(|r| r.as_array()).and_then(|a| a.first()) {
+        for k in ["prompt_tokens", "output_tokens", "decode_tok_s", "ttft_s", "hit_rate", "prompt_ms", "duration_s"] {
+            if let Some(val) = last.get(k) {
+                add(&format!("last.{k}"), val);
+            }
+        }
+    }
+    out
+}
+
+/// Windowed throughput (tok/s) from a basalt-family JSON feed. The
+/// `requests` array is NEWEST-FIRST: walk it until the first complete
+/// entry (a queued/aborted slot has null rates). Prefill excludes the
+/// reused (prefix-cache) tokens — same semantics as the dashboard's
+/// per-request page; decode is the request's own rate.
+fn json_throughput(v: &serde_json::Value) -> Option<(f64, f64)> {
+    let reqs = v.get("requests")?.as_array()?;
+    for last in reqs {
+        let Some(prompt) = last.get("prompt_tokens").and_then(|x| x.as_f64()) else { continue };
+        let Some(prompt_ms) = last.get("prompt_ms").and_then(|x| x.as_f64()) else { continue };
+        let Some(decode) = last.get("decode_tok_s").and_then(|x| x.as_f64()) else { continue };
+        if prompt_ms <= 0.0 {
+            continue;
+        }
+        let reused = last.get("reused").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        return Some(((prompt - reused) / (prompt_ms / 1000.0), decode));
+    }
+    None
+}
+
 /// Minimal Prometheus text parser: `name{labels} value` pairs.
 fn parse_metrics(text: &str) -> Vec<(String, f64)> {
     let mut out = Vec::new();
@@ -662,4 +744,34 @@ fn parse_metrics(text: &str) -> Vec<(String, f64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_metrics_flatten_and_throughput() {
+        let text = r#"{"totals": {"requests": 434, "prompt": 47419725, "reused": 45380948, "written": 295125, "prompt_ms": 673356.1, "decode_ms": 2050520.3, "cost_usd": 0.0},
+ "live": {"state": "idle", "tok_s": null, "queued": 0, "prompt_tokens": null, "generated": null, "elapsed_s": null, "prefill_tok_s_mean": null},
+ "hardware": {"gpus": [{"util": 0, "mem_used": 15942537216, "mem_total": 17103323136, "temp": 44, "power": 54.155, "power_limit": 151.2, "sm_clock": 2820, "mem_clock": 13801}]},
+ "requests": [{"id": "r_0434", "path": "/v1/chat/completions", "prompt_tokens": 79062, "output_tokens": 143, "prompt_ms": 214.4, "decode_tok_s": 187.6, "hit_rate": 0.999, "ttft_s": 0.24, "duration_s": 1.0, "reused": 78964},
+              {"id": "r_0100", "prompt_tokens": 303, "output_tokens": 0, "prompt_ms": 265.1, "decode_tok_s": null}]}"#;
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        let pairs = parse_json_metrics(&v);
+        let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"totals.requests"));
+        assert!(names.contains(&"totals.decode_ms"));
+        assert!(names.contains(&"live.queued"));
+        assert!(names.contains(&"gpu.temp"));
+        assert!(names.contains(&"gpu.mem_total"));
+        assert!(names.contains(&"last.decode_tok_s"));
+        assert!(names.contains(&"last.hit_rate"));
+        assert!(!names.contains(&"live.tok_s")); // null skipped
+        assert!(!names.contains(&"totals.cost_usd")); // costs skipped
+        let (prefill, decode) = json_throughput(&v).unwrap();
+        // newest-first: skips the incomplete older entry, excludes reused tokens
+        assert!((prefill - (79062.0 - 78964.0) / 0.2144).abs() < 1.0);
+        assert!((decode - 187.6).abs() < 0.001);
+    }
 }

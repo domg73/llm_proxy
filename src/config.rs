@@ -490,6 +490,7 @@ stats_port = 19935
         let mut cfg = Config {
             proxy: ProxyConfig { port: 1, stats_port: 2 },
             web_search: WebSearchConfig::default(),
+            telegram: Some(TelegramConfig::default()),
             remote: None,
             active_profile: Some("a".into()),
             token: None,
@@ -534,6 +535,7 @@ stats_port = 19935
         let cfg = Config {
             proxy: ProxyConfig { port: 1, stats_port: 2 },
             web_search: WebSearchConfig::default(),
+            telegram: Some(TelegramConfig::default()),
             remote: None,
             active_profile: None,
             token: Some(tok.clone()),
